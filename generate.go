@@ -10,7 +10,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func GetQuote(data [TDX_REPORT_DATA_SIZE]byte) ([]byte, error) {
+// GetQuote generates a TDX quote for the given user data.
+// Supported quote formats - QuoteV5.
+func GetQuote(data [reportDataSize]byte) ([]byte, error) {
 	const devicePath = "/dev/tdx_guest"
 	fd, err := unix.Open(devicePath, unix.O_RDWR|unix.O_SYNC, 0)
 	if err != nil {
@@ -31,8 +33,8 @@ func GetQuote(data [TDX_REPORT_DATA_SIZE]byte) ([]byte, error) {
 }
 
 const (
-	TDX_REPORT_DATA_SIZE = 64
-	TDX_REPORT_SIZE      = 1024
+	reportDataSize = 64
+	reportSize     = 1024
 
 	// ioctl
 	iocWrite = 1
@@ -58,12 +60,12 @@ const (
 // TdxReportReq is tdx_report_req,
 // https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L98-L101
 type TdxReportReq struct {
-	ReportData [TDX_REPORT_DATA_SIZE]byte
-	TdReport   [TDX_REPORT_SIZE]byte
+	ReportData [reportDataSize]byte
+	TdReport   [reportSize]byte
 }
 
 // https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L194-L219
-func getTdxReport(device uintptr, data [TDX_REPORT_DATA_SIZE]byte) ([TDX_REPORT_SIZE]byte, error) {
+func getTdxReport(device uintptr, data [reportDataSize]byte) ([reportSize]byte, error) {
 	req := TdxReportReq{ReportData: data}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, device, tdxCmdGetReport, uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
@@ -85,10 +87,10 @@ type QgsMsgHeader struct {
 // QgsMsgGetQuoteReq is qgs_msg_get_quote_req_t,
 // https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/qgs_msg_lib/inc/qgs_msg_lib.h#L81-L86
 type QgsMsgGetQuoteReq struct {
-	Header       QgsMsgHeader          // header.type = GET_QUOTE_REQ (0)
-	ReportSize   uint32                // cannot be 0
-	IdListSize   uint32                // length of id_list, in byte, can be 0
-	ReportIdList [TDX_REPORT_SIZE]byte // report followed by id list
+	Header       QgsMsgHeader     // header.type = GET_QUOTE_REQ (0)
+	ReportSize   uint32           // cannot be 0
+	IdListSize   uint32           // length of id_list, in byte, can be 0
+	ReportIdList [reportSize]byte // report followed by id list
 }
 
 // QgsMsgGetQuoteResp is qgs_msg_get_quote_resp_t,
@@ -103,15 +105,15 @@ type QgsMsgGetQuoteResp struct {
 // TdxQuoteHdr is tdx_quote_hdr,
 // https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L108-L119
 type TdxQuoteHdr struct {
-	Version uint64             // Quote version, filled by TD
-	Status  uint64             // Status code of Quote request, filled by VMM
-	InLen   uint32             // Length of TDREPORT, filled by TD
-	OutLen  uint32             // Length of Quote, filled by VMM
-	Data    [REQ_BUF_SIZE]byte // Actual Quote data or TDREPORT on input
+	Version uint64           // Quote version, filled by TD
+	Status  uint64           // Status code of Quote request, filled by VMM
+	InLen   uint32           // Length of TDREPORT, filled by TD
+	OutLen  uint32           // Length of Quote, filled by VMM
+	Data    [reqBufSize]byte // Actual Quote data or TDREPORT on input
 }
 
 const (
-	REQ_BUF_SIZE = 4 * 4 * 1024 // 4 pages
+	reqBufSize = 4 * 4 * 1024 // 4 pages
 )
 
 // TdxQuoteReq is tdx_quote_req,
@@ -121,7 +123,7 @@ type TdxQuoteReq struct {
 	Len uint64
 }
 
-func getTdxQuote(device uintptr, report [TDX_REPORT_SIZE]byte) ([]byte, error) {
+func getTdxQuote(device uintptr, report [reportSize]byte) ([]byte, error) {
 	const (
 		headerSize        = 4
 		msgSize           = uint32(unsafe.Sizeof(QgsMsgGetQuoteReq{}))
@@ -141,7 +143,7 @@ func getTdxQuote(device uintptr, report [TDX_REPORT_SIZE]byte) ([]byte, error) {
 			Size:         msgSize,
 			ErrorCode:    0,
 		},
-		ReportSize:   TDX_REPORT_SIZE,
+		ReportSize:   reportSize,
 		IdListSize:   0,
 		ReportIdList: report,
 	}
@@ -151,7 +153,7 @@ func getTdxQuote(device uintptr, report [TDX_REPORT_SIZE]byte) ([]byte, error) {
 		Status:  0,
 		InLen:   headerSize + msgSize,
 		OutLen:  0,
-		Data:    [REQ_BUF_SIZE]byte{},
+		Data:    [reqBufSize]byte{},
 	}
 	// https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L611-L616
 	binary.BigEndian.PutUint32(hdr.Data[:headerSize], msgSize)
@@ -160,7 +162,7 @@ func getTdxQuote(device uintptr, report [TDX_REPORT_SIZE]byte) ([]byte, error) {
 	// https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L755-L800
 	arg := TdxQuoteReq{
 		Buf: uint64(uintptr(unsafe.Pointer(&hdr))),
-		Len: REQ_BUF_SIZE,
+		Len: reqBufSize,
 	}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, device, tdxCmdGetQuote, uintptr(unsafe.Pointer(&arg)))
 	if errno != 0 {
