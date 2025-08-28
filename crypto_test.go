@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestParseAndVerifyCertByChain(t *testing.T) {
+func TestParseAndVerifyCert(t *testing.T) {
 	sgxPckCrlIssuerChain := []byte(`
 -----BEGIN CERTIFICATE-----
 MIICljCCAj2gAwIBAgIVAJVvXc29G+HpQEnJ1PQzzgFXC95UMAoGCCqGSM49BAMC
@@ -40,7 +40,12 @@ Ur9QGzknBqwwDgYDVR0PAQH/BAQDAgEGMBIGA1UdEwEB/wQIMAYBAf8CAQEwCgYI
 KoZIzj0EAwIDSQAwRgIhAOW/5QkR+S9CiSDcNoowLuPRLsWGf/Yi7GSX94BgwTwg
 AiEA4J0lrHoMs+Xo5o/sX6O9QWxHRAvZUGOdRQ7cvqRXaqI=
 -----END CERTIFICATE-----`)
-	cert, err := ParseAndVerifyCertByChain(sgxPckCrlIssuerChain)
+	chain, err := parseCertChain(sgxPckCrlIssuerChain)
 	assert.NoError(t, err)
-	assert.Equal(t, "Intel SGX PCK Platform CA", cert.Subject.CommonName)
+	assert.Len(t, chain, 2)
+
+	cert, rootCert := chain[0], chain[1]
+	assert.True(t, rootCa.Equal(rootCert))
+	err = verifyCert(cert, rootCert, "Intel SGX PCK Platform CA", nil)
+	assert.NoError(t, err)
 }

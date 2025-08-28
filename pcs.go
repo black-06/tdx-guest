@@ -7,14 +7,11 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"time"
 
 	"github.com/pkg/errors"
-	"golang.org/x/crypto/cryptobyte"
-	"golang.org/x/crypto/cryptobyte/asn1"
 )
 
 // PcsClient is client for Intel® SGX and Intel® TDX Provisioning Certification Service
@@ -23,11 +20,34 @@ type PcsClient struct {
 	baseUrl string
 }
 
+func (client *PcsClient) GetRootCrl() (*x509.RevocationList, error) {
+	const rootCaCrlUrl = "https://certificates.trustedservices.intel.com/IntelSGXRootCA.der"
+	body, _, err := client.request(rootCaCrlUrl)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	crl, err := x509.ParseRevocationList(body)
+	if err != nil {
+		return nil, errors.Wrap(err, "parse crl failed")
+	}
+	return crl, nil
+}
+
 // GetPckCrl is Get Revocation List V4.
 // Retrieve X.509 Certificate Revocation List with revoked SGX PCK Certificates.
 // CRL is issued by Intel SGX Processor CA or Platform CA.
 // https://api.portal.trustedservices.intel.com/content/documentation.html#pcs-revocation-v4
-func (client *PcsClient) GetPckCrl(ca string) (*x509.RevocationList, error) {
+func (client *PcsClient) GetPckCrl(commonName string) (*x509.RevocationList, error) {
+	var ca string
+	switch commonName {
+	case "Intel SGX PCK Platform CA":
+		ca = "platform"
+	case "Intel SGX PCK Processor CA":
+		ca = "processor"
+	default:
+		return nil, errors.Errorf("invalid common name %s", ca)
+	}
+
 	body, header, err := client.request(fmt.Sprintf("%s/sgx/certification/v4/pckcrl?ca=%s", client.baseUrl, ca))
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -40,19 +60,12 @@ func (client *PcsClient) GetPckCrl(ca string) (*x509.RevocationList, error) {
 	}
 
 	const headerName = "SGX-PCK-CRL-Issuer-Chain"
-	chainPem, err := url.QueryUnescape(header.Get(headerName))
-	if err != nil {
-		return nil, errors.Wrap(err, "decode chain failed")
-	}
-	cert, err := ParseAndVerifyCertByChain([]byte(chainPem))
-	if err != nil {
-		return nil, errors.Wrap(err, "parse chain failed")
-	}
-	err = VerifyCrl(crl, cert)
+	err = client.verifyResponse(header.Get(headerName), commonName, func(cert *x509.Certificate) error {
+		return verifyCrl(crl, cert)
+	})
 	if err != nil {
 		return nil, errors.Wrap(err, "verify crl failed")
 	}
-
 	return crl, nil
 }
 
@@ -74,11 +87,11 @@ func (client *PcsClient) GetTcbInfo(fmspc [6]byte) (*TcbInfo, error) {
 	}
 
 	const headerName = "Tcb-Info-Issuer-Chain"
-	err = client.verifyResponse(header.Get(headerName), resp.TcbInfo, resp.Signature)
+	const commonName = "Intel SGX TCB Signing"
+	err = client.verifySignedResponse(header.Get(headerName), commonName, resp.TcbInfo, resp.Signature)
 	if err != nil {
 		return nil, errors.Wrap(err, "verify tcb info failed")
 	}
-
 	var tcbInfo TcbInfo
 	if err = json.Unmarshal(resp.TcbInfo, &tcbInfo); err != nil {
 		return nil, errors.Wrap(err, "parse tcb info failed")
@@ -103,7 +116,8 @@ func (client *PcsClient) GetQeIdentity() (*EnclaveIdentity, error) {
 	}
 
 	const headerName = "SGX-Enclave-Identity-Issuer-Chain"
-	err = client.verifyResponse(header.Get(headerName), resp.EnclaveIdentity, resp.Signature)
+	const commonName = "Intel SGX TCB Signing"
+	err = client.verifySignedResponse(header.Get(headerName), commonName, resp.EnclaveIdentity, resp.Signature)
 	if err != nil {
 		return nil, errors.Wrap(err, "verify qe identity failed")
 	}
@@ -132,31 +146,45 @@ func (client *PcsClient) request(url string) ([]byte, http.Header, error) {
 	return body, response.Header, nil
 }
 
-func (client *PcsClient) verifyResponse(chainPemHeader string, signed []byte, signatureHex string) error {
+func (client *PcsClient) verifySignedResponse(chainPemHeader, certCN string, signed []byte, signatureHex string) error {
+	return client.verifyResponse(chainPemHeader, certCN, func(cert *x509.Certificate) error {
+		signature, err := hex.DecodeString(signatureHex)
+		if err != nil {
+			return errors.Wrap(err, "decode signature failed")
+		}
+		signature, err = signatureToDer(signature)
+		if err != nil {
+			return errors.Wrap(err, "decode signature failed")
+		}
+		err = cert.CheckSignature(x509.ECDSAWithSHA256, signed, signature)
+		if err != nil {
+			return errors.Wrap(err, "verify signature failed")
+		}
+		return nil
+	})
+}
+
+func (client *PcsClient) verifyResponse(chainPemHeader, certCN string, verifier func(cert *x509.Certificate) error) error {
 	chainPem, err := url.QueryUnescape(chainPemHeader)
 	if err != nil {
 		return errors.Wrap(err, "decode chain failed")
 	}
-	cert, err := ParseAndVerifyCertByChain([]byte(chainPem))
+	chain, err := parseCertChain([]byte(chainPem))
 	if err != nil {
 		return errors.Wrap(err, "parse chain failed")
 	}
-
-	signature, err := hex.DecodeString(signatureHex)
-	if err != nil {
-		return errors.Wrap(err, "decode signature failed")
+	if len(chain) != 2 {
+		return errors.New("invalid chain length")
 	}
-	var b cryptobyte.Builder
-	b.AddASN1(asn1.SEQUENCE, func(b *cryptobyte.Builder) {
-		b.AddASN1BigInt(new(big.Int).SetBytes(signature[:32]))
-		b.AddASN1BigInt(new(big.Int).SetBytes(signature[32:]))
-	})
-	signature, err = b.Bytes()
-	if err != nil {
-		return errors.Wrap(err, "decode signature failed")
+	cert, rootCert := chain[0], chain[1]
+	if !rootCa.Equal(rootCert) {
+		return errors.New("invalid root cert")
 	}
-
-	return cert.CheckSignature(x509.ECDSAWithSHA256, signed, signature)
+	err = verifyCert(cert, rootCert, certCN, nil)
+	if err != nil {
+		return errors.Wrap(err, "invalid cert")
+	}
+	return verifier(cert)
 }
 
 // TcbInfo

@@ -9,10 +9,13 @@ import (
 var client = PcsClient{baseUrl: "https://api.trustedservices.intel.com"}
 
 func TestGetPckCrl(t *testing.T) {
-	crl, err := client.GetPckCrl("platform")
+	crl, err := client.GetPckCrl("Intel SGX PCK Platform CA")
 	assert.NoError(t, err)
 	assert.NotEmpty(t, crl)
-	assert.Equal(t, "Intel SGX PCK Platform CA", crl.Issuer.CommonName)
+
+	crl, err = client.GetPckCrl("Intel SGX PCK Processor CA")
+	assert.NoError(t, err)
+	assert.NotEmpty(t, crl)
 }
 
 func TestGetTcbInfo(t *testing.T) {
