@@ -18,6 +18,11 @@ import (
 // https://api.portal.trustedservices.intel.com/content/documentation.html#pcs
 type PcsClient struct {
 	baseUrl string
+	now     time.Time
+}
+
+func NewPcsClient(baseUrl string, now time.Time) PcsClient {
+	return PcsClient{baseUrl: baseUrl, now: now}
 }
 
 func (client *PcsClient) GetRootCrl() (*x509.RevocationList, error) {
@@ -29,6 +34,10 @@ func (client *PcsClient) GetRootCrl() (*x509.RevocationList, error) {
 	crl, err := x509.ParseRevocationList(body)
 	if err != nil {
 		return nil, errors.Wrap(err, "parse crl failed")
+	}
+	err = verifyCrl(crl, rootCa, client.now)
+	if err != nil {
+		return nil, errors.Wrap(err, "verify crl failed")
 	}
 	return crl, nil
 }
@@ -61,7 +70,7 @@ func (client *PcsClient) GetPckCrl(commonName string) (*x509.RevocationList, err
 
 	const headerName = "SGX-PCK-CRL-Issuer-Chain"
 	err = client.verifyResponse(header.Get(headerName), commonName, func(cert *x509.Certificate) error {
-		return verifyCrl(crl, cert)
+		return verifyCrl(crl, cert, client.now)
 	})
 	if err != nil {
 		return nil, errors.Wrap(err, "verify crl failed")
@@ -96,6 +105,25 @@ func (client *PcsClient) GetTcbInfo(fmspc [6]byte) (*TcbInfo, error) {
 	if err = json.Unmarshal(resp.TcbInfo, &tcbInfo); err != nil {
 		return nil, errors.Wrap(err, "parse tcb info failed")
 	}
+
+	// check tcb info
+	if tcbInfo.ID != "SGX" && tcbInfo.ID != "TDX" {
+		return nil, errors.Errorf("unsupported tcb info id %s", resp.TcbInfo)
+	}
+	if tcbInfo.Version != 2 && tcbInfo.Version != 3 {
+		return nil, errors.Errorf("unsupported tcb info version %d", tcbInfo.Version)
+	}
+	if tcbInfo.IssueDate.After(client.now) {
+		return nil, errors.New("tcb info is not yet valid")
+	}
+	if tcbInfo.NextUpdate.Before(client.now) {
+		return nil, errors.New("tcb info is expired")
+	}
+	// 4.1.2.7.4
+	if tcbInfo.TcbType != 0 {
+		return nil, errors.Errorf("unsupported tcb info type %d", tcbInfo.TcbType)
+	}
+
 	return &tcbInfo, nil
 }
 
@@ -126,6 +154,14 @@ func (client *PcsClient) GetQeIdentity() (*EnclaveIdentity, error) {
 	if err = json.Unmarshal(resp.EnclaveIdentity, &enclaveIdentity); err != nil {
 		return nil, errors.Wrap(err, "parse qe identity failed")
 	}
+	// 4.1.2.5.15: check enclave identity
+	if enclaveIdentity.Version != 2 {
+		return nil, errors.Errorf("invalid version %d for tdx tee", enclaveIdentity.Version)
+	}
+	if enclaveIdentity.ID != "TD_QE" {
+		return nil, errors.New("enclave identity is not generated for tdx and does not match quote's tee")
+	}
+
 	return &enclaveIdentity, nil
 }
 
@@ -180,7 +216,7 @@ func (client *PcsClient) verifyResponse(chainPemHeader, certCN string, verifier 
 	if !rootCa.Equal(rootCert) {
 		return errors.New("invalid root cert")
 	}
-	err = verifyCert(cert, rootCert, certCN, nil)
+	err = verifyCert(cert, rootCert, certCN, nil, client.now)
 	if err != nil {
 		return errors.Wrap(err, "invalid cert")
 	}
@@ -194,8 +230,8 @@ type TcbInfo struct {
 	Version                 int                 `json:"version"`
 	IssueDate               time.Time           `json:"issueDate"`
 	NextUpdate              time.Time           `json:"nextUpdate"`
-	Fmspc                   string              `json:"fmspc"`
-	PceID                   string              `json:"pceId"`
+	Fmspc                   HexBytes            `json:"fmspc"`
+	PceID                   HexBytes            `json:"pceId"`
 	TcbType                 int                 `json:"tcbType"`
 	TcbEvaluationDataNumber int                 `json:"tcbEvaluationDataNumber"`
 	TdxModule               TdxModule           `json:"tdxModule"`
@@ -204,35 +240,45 @@ type TcbInfo struct {
 }
 
 type TdxModule struct {
-	MrSigner       string `json:"mrsigner"`
-	Attributes     string `json:"attributes"`
-	AttributesMask string `json:"attributesMask"`
+	MrSigner       HexBytes `json:"mrsigner"`
+	Attributes     HexBytes `json:"attributes"`
+	AttributesMask HexBytes `json:"attributesMask"`
 }
 
 type TdxModuleIdentity struct {
-	ID             string     `json:"id"`
-	MrSigner       string     `json:"mrsigner"`
-	Attributes     string     `json:"attributes"`
-	AttributesMask string     `json:"attributesMask"`
-	TcbLevels      []TcbLevel `json:"tcbLevels"`
+	TdxModule
+	ID        string     `json:"id"`
+	TcbLevels []TcbLevel `json:"tcbLevels"`
 }
+
+type TcbStatus string
+
+const (
+	TcbStatusUpToDate                          TcbStatus = "UpToDate"
+	TcbStatusConfigurationNeeded               TcbStatus = "ConfigurationNeeded"
+	TcbStatusOutOfDate                         TcbStatus = "OutOfDate"
+	TcbStatusOutOfDateConfigurationNeeded      TcbStatus = "OutOfDateConfigurationNeeded"
+	TcbStatusConfigurationAndSWHardeningNeeded TcbStatus = "ConfigurationAndSWHardeningNeeded"
+	TcbStatusSWHardeningNeeded                 TcbStatus = "SWHardeningNeeded"
+	TcbStatusRevoked                           TcbStatus = "Revoked"
+)
 
 type TcbLevel struct {
 	Tcb         Tcb       `json:"tcb"`
 	TcbDate     time.Time `json:"tcbDate"`
-	TcbStatus   string    `json:"tcbStatus"`
+	TcbStatus   TcbStatus `json:"tcbStatus"`
 	AdvisoryIDs []string  `json:"advisoryIDs"`
 }
 
 type Tcb struct {
-	IsvSvn           int            `json:"isvsvn"` // TDX SEAM module's ISV SVN, Wrong "isvnsvn" in document
-	SgxTcbComponents []TcbComponent `json:"sgxtcbcomponents"`
-	PceSvn           int            `json:"pcesvn"`
-	TdxTcbComponents []TcbComponent `json:"tdxtcbcomponents"`
+	IsvSvn           uint16           `json:"isvsvn"` // TDX SEAM module's ISV SVN, Wrong "isvnsvn" in document
+	SgxTcbComponents [16]TcbComponent `json:"sgxtcbcomponents"`
+	PceSvn           int              `json:"pcesvn"`
+	TdxTcbComponents [16]TcbComponent `json:"tdxtcbcomponents"`
 }
 
 type TcbComponent struct {
-	Svn      int    `json:"svn"`
+	Svn      uint8  `json:"svn"`
 	Category string `json:"category"`
 	Type     string `json:"type"`
 }
@@ -245,11 +291,11 @@ type EnclaveIdentity struct {
 	IssueDate               time.Time  `json:"issueDate"`
 	NextUpdate              time.Time  `json:"nextUpdate"`
 	TcbEvaluationDataNumber int        `json:"tcbEvaluationDataNumber"`
-	MiscSelect              string     `json:"miscselect"`
-	MiscSelectMask          string     `json:"miscSelectMask"`
-	Attributes              string     `json:"attributes"`
-	AttributesMask          string     `json:"attributesMask"`
-	MrSigner                string     `json:"mrsigner"`
-	IsvProdID               int        `json:"isvprodid"`
+	MiscSelect              HexUint32  `json:"miscselect"`
+	MiscSelectMask          HexUint32  `json:"miscSelectMask"`
+	Attributes              HexBytes   `json:"attributes"`
+	AttributesMask          HexBytes   `json:"attributesMask"`
+	MrSigner                HexBytes   `json:"mrsigner"`
+	IsvProdID               uint16     `json:"isvprodid"`
 	TcbLevels               []TcbLevel `json:"tcbLevels"`
 }

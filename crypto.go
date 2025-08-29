@@ -35,6 +35,9 @@ func init() {
 }
 
 func parseCertChain(chainPem []byte) ([]*x509.Certificate, error) {
+	if len(chainPem) == 0 {
+		return nil, errors.New("empty chain")
+	}
 	var chain []*x509.Certificate
 	for block, rest := pem.Decode(chainPem); block != nil; block, rest = pem.Decode(rest) {
 		cert, err := x509.ParseCertificate(block.Bytes)
@@ -46,7 +49,7 @@ func parseCertChain(chainPem []byte) ([]*x509.Certificate, error) {
 	return chain, nil
 }
 
-func verifyCert(cert, parent *x509.Certificate, certCN string, parentCrl *x509.RevocationList) error {
+func verifyCert(cert, parent *x509.Certificate, certCN string, parentCrl *x509.RevocationList, now time.Time) error {
 	if cert == nil {
 		return errors.New("x509: cert is nil")
 	}
@@ -81,27 +84,25 @@ func verifyCert(cert, parent *x509.Certificate, certCN string, parentCrl *x509.R
 	if !bytes.Equal(cert.RawIssuer, parent.RawSubject) {
 		return errors.New("x509: issuer name does not match subject from issuing cert")
 	}
-	now := time.Now()
 	if now.Before(cert.NotBefore) {
 		return errors.New("x509: cert is not yet valid")
 	}
 	if now.After(cert.NotAfter) {
-		return errors.New("x509: cert has expired")
+		return errors.New("x509: cert is expired")
 	}
 	err := cert.CheckSignatureFrom(parent)
 	return errors.Wrap(err, "x509: verify cert failed")
 }
 
-func verifyCrl(crl *x509.RevocationList, cert *x509.Certificate) error {
-	now := time.Now()
+func verifyCrl(crl *x509.RevocationList, cert *x509.Certificate, now time.Time) error {
+	if !bytes.Equal(crl.RawIssuer, cert.RawSubject) {
+		return errors.New("x509: issuer name does not match subject from issuing cert")
+	}
 	if crl.ThisUpdate.After(now) {
 		return errors.New("x509: crl is not yet valid")
 	}
 	if crl.NextUpdate.Before(now) {
-		return errors.New("x509: crl has expired")
-	}
-	if crl.Issuer.String() != cert.Subject.String() {
-		return errors.New("x509: issuer name does not match subject from issuing cert")
+		return errors.New("x509: crl is expired")
 	}
 	if err := crl.CheckSignatureFrom(cert); err != nil {
 		return err
@@ -109,6 +110,7 @@ func verifyCrl(crl *x509.RevocationList, cert *x509.Certificate) error {
 	return nil
 }
 
+// signatureToDer converts the signature to DER format, see ecdsa.encodeSignature
 func signatureToDer(signature []byte) ([]byte, error) {
 	if len(signature) != 64 {
 		return nil, errors.Errorf("invalid signature size %d, expected 64", len(signature))

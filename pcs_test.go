@@ -1,12 +1,14 @@
 package tdx_guest
 
 import (
+	"bytes"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
 
-var client = PcsClient{baseUrl: "https://api.trustedservices.intel.com"}
+var client = NewPcsClient("https://api.trustedservices.intel.com", time.Now())
 
 func TestGetPckCrl(t *testing.T) {
 	crl, err := client.GetPckCrl("Intel SGX PCK Platform CA")
@@ -19,10 +21,12 @@ func TestGetPckCrl(t *testing.T) {
 }
 
 func TestGetTcbInfo(t *testing.T) {
-	tcbInfo, err := client.GetTcbInfo([6]byte{0x00, 0x80, 0x6F, 0x05, 0x00, 0x00})
+	fmspc := [6]byte{0x90, 0xC0, 0x6F, 0x00, 0x00, 0x00}
+	tcbInfo, err := client.GetTcbInfo(fmspc)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, tcbInfo)
-	assert.Equal(t, "00806f050000", tcbInfo.Fmspc)
+	assert.True(t, bytes.Equal(fmspc[:], tcbInfo.Fmspc))
+	assert.Equal(t, "TDX", tcbInfo.ID)
 }
 
 func TestGetQeIdentity(t *testing.T) {

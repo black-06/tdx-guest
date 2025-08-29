@@ -6,34 +6,112 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
+	"fmt"
 	"math/big"
+	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 )
 
 type VerifyOptions struct {
-	CheckCrl   bool
-	PcsBaseUrl string
+	GetCollateral bool
+	CheckCrl      bool
+	PcsBaseUrl    string
+	Now           time.Time
 }
 
-func VerifyQuote(quote *SgxQuote, options VerifyOptions) error {
+func DefaultVerifyOptions() VerifyOptions {
+	return VerifyOptions{
+		PcsBaseUrl: "https://api.trustedservices.intel.com",
+		Now:        time.Now(),
+	}
+}
+
+// VerifyQuote verifies the TDX quote using the pck certificate, tcb info, and qe identity.
+// Supported quote formats - QuoteV5.
+// https://github.com/intel/SGX-TDX-DCAP-QuoteVerificationLibrary/tree/v1.1.8886 (qvl)
+func VerifyQuote(quoteRaw []byte, options VerifyOptions) error {
+	// 4.1.2.5.1, 4.1.2.5.2: check parameters
+	// 4.1.2.5.3: parse quote, check format
+	quote, err := parseQuote(quoteRaw)
+	if err != nil {
+		return errors.Wrap(err, "parse quote failed")
+	}
+	// 4.1.2.5.4, 4.1.2.5.6, 4.1.2.5.7, 4.1.2.5.8 in parsePckCert
 	pckCert, err := parsePckCert(quote.SignatureData.Data.Data, options)
 	if err != nil {
 		return errors.Wrap(err, "parse pck cert failed")
 	}
-	// 4.1.2.4.12
-	// Verify QE Report
+
+	if options.GetCollateral {
+		// 4.1.2.5.5: parse pck cert extension
+		pckExt, err := parsePckExtension(pckCert)
+		if err != nil {
+			return errors.Wrap(err, "parse pck cert extension failed")
+		}
+		client := NewPcsClient(options.PcsBaseUrl, options.Now)
+		// 4.1.2.5.9: get tcb info
+		tcbInfo, err := client.GetTcbInfo(pckExt.Fmspc)
+		if err != nil {
+			return errors.Wrap(err, "get tcb info failed")
+		}
+		// 4.1.2.5.10: check tcb info id and version by tee type
+		if tcbInfo.Version >= 3 {
+			if tcbInfo.ID == "TDX" && quote.Header.TeeType != TeeTypeTdx {
+				return errors.New("tcb info is generated for tdx and does not match quote's tee")
+			}
+			if tcbInfo.ID == "SGX" && quote.Header.TeeType != TeeTypeSgx {
+				return errors.New("tcb info is generated for sgx and does not match quote's tee")
+			}
+		} else if quote.Header.TeeType == TeeTypeTdx {
+			return errors.Errorf("invalid tcb info version %d for tdx tee", tcbInfo.Version)
+		}
+		// 4.1.2.5.11: check pck extension by tcb info
+		if !bytes.Equal(pckExt.Fmspc[:], tcbInfo.Fmspc) {
+			return errors.Errorf("fmspc in pck cert %x does not match fmspc in tcb info %x", tcbInfo.Fmspc, pckExt.Fmspc)
+		}
+		if !bytes.Equal(pckExt.PceID[:], tcbInfo.PceID) {
+			return errors.Errorf("pceid in pck cert %x does not match pceid in tcb info %x", tcbInfo.PceID, tcbInfo.PceID)
+		}
+		// 4.1.2.5.12
+		moduleIdentityId := fmt.Sprintf("TDX_%02x", quote.ReportBody.TeeTcbSvn[1])
+		moduleIdentity, ok := find(tcbInfo.TdxModuleIdentities, func(identity TdxModuleIdentity) bool {
+			return strings.EqualFold(identity.ID, moduleIdentityId)
+		})
+		if !ok {
+			return errors.New("tdx module identity not found")
+		}
+		if tcbInfo.Version >= 3 && tcbInfo.ID == "TDX" {
+			// 4.1.2.5.12.1
+			if !bytes.Equal(quote.ReportBody.MrSignerSeam[:], moduleIdentity.MrSigner) {
+				return errors.Errorf("mr signer in quote %x does not match mr signer in tcb info %x", quote.ReportBody.MrSignerSeam, moduleIdentity.MrSigner)
+			}
+			// 4.1.2.5.12.2
+			// attributes mask is not used in qvl, is it a bug?
+			if !bytes.Equal(quote.ReportBody.SeamAttributes[:], moduleIdentity.Attributes) {
+				return errors.Errorf("attributes in quote %x does not match attributes in tcb info %x", quote.ReportBody.SeamAttributes, moduleIdentity.Attributes)
+			}
+		}
+
+		// 4.1.2.5.18
+		err = verifyTcbLevel(moduleIdentity, pckExt.Tcb, quote.ReportBody.TeeTcbSvn)
+		if err != nil {
+			return errors.Wrap(err, "verify tcb level failed")
+		}
+	}
+
+	// 4.1.2.5.13: verify qe report
 	qeReportSignature, err := signatureToDer(quote.SignatureData.Data.QeReportSignature[:])
 	if err != nil {
 		return errors.Wrap(err, "decode qe report signature failed")
 	}
-	err = pckCert.CheckSignature(x509.ECDSAWithSHA256, quote.SignatureData.Data.QeReportSigned, qeReportSignature)
+	err = pckCert.CheckSignature(x509.ECDSAWithSHA256, quote.SignatureData.Data.qeReportSigned, qeReportSignature)
 	if err != nil {
 		return errors.Wrap(err, "verify qe report failed")
 	}
 
-	// 4.1.2.4.13
-	// Verify Attestation Key and QE Auth Data
+	// 4.1.2.5.14: verify attestation key and qe auth data
 	hasher := sha256.New()
 	hasher.Write(quote.SignatureData.AttestationKey[:])
 	hasher.Write(quote.SignatureData.Data.QeAuthData.Data)
@@ -41,8 +119,21 @@ func VerifyQuote(quote *SgxQuote, options VerifyOptions) error {
 		return errors.New("qe report data does not match with value of sha256 calculated over the concatenation of ecdsa attestation key and qe authenticated data")
 	}
 
-	// 4.12.2.4.16
-	// Verify quote signature
+	if options.GetCollateral {
+		client := NewPcsClient(options.PcsBaseUrl, options.Now)
+		// 4.1.2.5.15 in GetQeIdentity
+		qeIdentity, err := client.GetQeIdentity()
+		if err != nil {
+			return errors.Wrap(err, "get qe identity failed")
+		}
+		// 4.1.2.5.16
+		err = verifyQeReport(quote.SignatureData.Data.QeReport, qeIdentity)
+		if err != nil {
+			return errors.Wrap(err, "verify qe report failed")
+		}
+	}
+
+	// 4.1.2.5.17: verify quote signature
 	pubKey := ecdsa.PublicKey{
 		Curve: elliptic.P256(),
 		X:     new(big.Int).SetBytes(quote.SignatureData.AttestationKey[:32]),
@@ -51,7 +142,7 @@ func VerifyQuote(quote *SgxQuote, options VerifyOptions) error {
 	if !pubKey.Curve.IsOnCurve(pubKey.X, pubKey.Y) {
 		return errors.New("invalid attestation key")
 	}
-	signedHash := sha256.Sum256(quote.Signed)
+	signedHash := sha256.Sum256(quote.signed)
 	signature, err := signatureToDer(quote.SignatureData.Signature[:])
 	if err != nil {
 		return errors.Wrap(err, "decode quote signature failed")
@@ -63,39 +154,85 @@ func VerifyQuote(quote *SgxQuote, options VerifyOptions) error {
 	return nil
 }
 
-func parsePckCert(pckChainPem []byte, options VerifyOptions) (*x509.Certificate, error) {
-	chain, err := parseCertChain(pckChainPem)
-	if err != nil {
-		return nil, errors.Wrap(err, "parse pck chain failed")
+func verifyQeReport(qeReport EnclaveReport, qeIdentity *EnclaveIdentity) error {
+	// 4.1.2.9.5
+	if miscSelect := qeReport.MiscSelect & uint32(qeIdentity.MiscSelectMask); miscSelect != uint32(qeIdentity.MiscSelect) {
+		return errors.Errorf("misc select in qe report %v does not match misc select in qe identity %v", miscSelect, qeIdentity.MiscSelect)
 	}
-	if len(chain) != 3 {
-		return nil, errors.New("invalid pck chain length")
+	// 4.1.2.9.6
+	if attributes := applyMask(qeReport.Attributes[:], qeIdentity.AttributesMask); !bytes.Equal(attributes, qeIdentity.Attributes) {
+		return errors.Errorf("attributes in qe report %x does not match attributes in qe identity %x", attributes, qeIdentity.Attributes)
 	}
-	pckCert, intermediateCert, rootCert := chain[0], chain[1], chain[2]
-	if !rootCa.Equal(rootCert) {
-		return nil, errors.New("invalid root cert")
+	// 4.1.2.9.7
+	if !bytes.Equal(qeReport.MrSigner[:], qeIdentity.MrSigner) {
+		return errors.Errorf("mr signer in qe report %x does not match mr signer in qe identity %x", qeReport.MrSigner, qeIdentity.MrSigner)
+	}
+	// 4.1.2.9.8
+	if qeReport.IsvProdID != qeIdentity.IsvProdID {
+		return errors.Errorf("isv prod id in qe report %v does not match isv prod id in qe identity %v", qeReport.IsvProdID, qeIdentity.IsvProdID)
+	}
+	// 4.1.2.9.9, 4.1.2.9.10
+	tcbLevel, ok := find(qeIdentity.TcbLevels, func(level TcbLevel) bool { return qeReport.IsvSvn >= level.Tcb.IsvSvn })
+	if !ok {
+		return errors.New("tcb level not found")
+	}
+	if tcbLevel.TcbStatus != TcbStatusUpToDate {
+		return errors.Errorf("tcb status is %s", tcbLevel.TcbStatus)
+	}
+	return nil
+}
+
+// In qvl, here status is very complicated.
+// We refer to the implementation of github.com/google/go-tdx-guest and only check TcbStatusUpToDate.
+// https://github.com/google/go-tdx-guest/blob/v0.3.1/verify/verify.go#L940-L964
+func verifyTcbLevel(moduleIdentity TdxModuleIdentity, pckTcb PckTcb, teeTcbSvn [16]byte) error {
+	tcbLevel, ok := matchTcbLevels(moduleIdentity.TcbLevels, pckTcb, teeTcbSvn)
+	if !ok {
+		return errors.New("matching tcb level not found")
+	}
+	if tcbLevel.TcbStatus != TcbStatusUpToDate {
+		return errors.Errorf("tdx tcb status is %s", tcbLevel.TcbStatus)
 	}
 
-	var intermediateCrl, rootCrl *x509.RevocationList
-	if options.CheckCrl {
-		client := PcsClient{baseUrl: options.PcsBaseUrl}
-		rootCrl, err = client.GetRootCrl()
-		if err != nil {
-			return nil, errors.Wrap(err, "get root crl failed")
+	if teeTcbSvn[1] > 0 {
+		isvSvn := uint16(teeTcbSvn[0])
+		tcbLevel, ok = find(moduleIdentity.TcbLevels, func(level TcbLevel) bool { return isvSvn >= level.Tcb.IsvSvn })
+		if !ok {
+			return errors.New("tdx module tcb level not found")
 		}
-		intermediateCrl, err = client.GetPckCrl(intermediateCert.Subject.CommonName)
-		if err != nil {
-			return nil, errors.Wrap(err, "get intermediate crl failed")
+		if tcbLevel.TcbStatus != TcbStatusUpToDate {
+			return errors.Errorf("tdx module tcb status is %s", tcbLevel.TcbStatus)
 		}
 	}
+	return nil
+}
 
-	err = verifyCert(intermediateCert, rootCert, intermediateCert.Subject.CommonName, rootCrl)
-	if err != nil {
-		return nil, errors.Wrap(err, "verify intermediate cert failed")
+func matchTcbLevels(tcbLevels []TcbLevel, pckTcb PckTcb, teeTcbSvn [16]byte) (TcbLevel, bool) {
+loop:
+	for _, tcbLevel := range tcbLevels {
+		// 4.1.2.5.18.1: cpu svn in pck is higher or equal
+		for i := 0; i < 16; i++ {
+			if pckTcb.Components[i] < tcbLevel.Tcb.SgxTcbComponents[i].Svn {
+				continue loop
+			}
+		}
+		// 4.1.2.5.18.2
+		if pckTcb.PceSvn < tcbLevel.Tcb.PceSvn {
+			continue loop
+		}
+		// 4.1.2.5.18.3: check if teeTcbSvn is nil, we skip.
+
+		// svn in quote body is higher or equal
+		index := 0
+		if teeTcbSvn[1] > 0 {
+			index = 2
+		}
+		for i := index; i < 16; i++ {
+			if teeTcbSvn[i] < tcbLevel.Tcb.TdxTcbComponents[i].Svn {
+				continue loop
+			}
+		}
+		return tcbLevel, true
 	}
-	err = verifyCert(pckCert, intermediateCert, "Intel SGX PCK Certificate", intermediateCrl)
-	if err != nil {
-		return nil, errors.Wrap(err, "verify pck cert failed")
-	}
-	return pckCert, nil
+	return TcbLevel{}, false
 }

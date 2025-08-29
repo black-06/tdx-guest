@@ -9,7 +9,12 @@ import (
 	"github.com/pkg/errors"
 )
 
-func ParseQuote(raw []byte) (*SgxQuote, error) {
+// parseQuote parses the TDX quote.
+// Supported quote formats - QuoteV4, QuoteV5.
+func parseQuote(raw []byte) (*SgxQuote, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("quote bytes is nil")
+	}
 	r := reader{bytes: raw, index: 0}
 	header, err := r.readSgxQuoteHeader()
 	if err != nil {
@@ -74,7 +79,7 @@ func ParseQuote(raw []byte) (*SgxQuote, error) {
 	default:
 		return nil, errors.Errorf("unsupported quote version %d", header.Version)
 	}
-	quote.Signed = raw[:r.index]
+	quote.signed = raw[:r.index]
 	quote.SignatureDataLen, err = r.readUint32()
 	if err != nil {
 		return nil, errors.Wrap(err, "read signature data len failed")
@@ -137,7 +142,7 @@ type SgxQuote struct {
 	Type             ReportBodyType
 	Size             uint32
 	ReportBody       SgxReport2BodyV15
-	Signed           []byte
+	signed           []byte
 	SignatureDataLen uint32
 	SignatureData    Ecdsa256BitQuoteV4AuthData
 }
@@ -311,7 +316,7 @@ func (r *reader) readEcdsa256BitQuoteV4AuthData() (*Ecdsa256BitQuoteV4AuthData, 
 
 type QeReportCertificationData struct {
 	QeReport          EnclaveReport
-	QeReportSigned    []byte
+	qeReportSigned    []byte
 	QeReportSignature [64]byte
 	QeAuthData        QeAuthData
 	Type              uint16
@@ -346,7 +351,7 @@ func (r *reader) readQeReportCertificationData() (*QeReportCertificationData, er
 	}
 	return &QeReportCertificationData{
 		QeReport:          *report,
-		QeReportSigned:    reportSigned,
+		qeReportSigned:    reportSigned,
 		QeReportSignature: *(*[64]byte)(unsafe.Pointer(&signature[0])),
 		QeAuthData:        *authData,
 		Type:              typ,
