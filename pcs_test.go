@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-var client = NewPcsClient("https://api.trustedservices.intel.com", time.Now())
+var client = NewPcsClient("https://api.trustedservices.intel.com", time.Now(), defaultRequest)
 
 func TestGetPckCrl(t *testing.T) {
 	crl, err := client.GetPckCrl("Intel SGX PCK Platform CA")

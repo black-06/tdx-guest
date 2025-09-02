@@ -28,25 +28,24 @@ func parsePckCert(pckChainPem []byte, options VerifyOptions) (*x509.Certificate,
 
 	var intermediateCrl, rootCrl *x509.RevocationList
 	if options.CheckCrl {
-		client := NewPcsClient(options.PcsBaseUrl, options.Now)
-		rootCrl, err = client.GetRootCrl()
+		rootCrl, err = options.PcsClient.GetRootCrl()
 		if err != nil {
 			return nil, errors.Wrap(err, "get root crl failed")
 		}
 		// 4.1.2.5.6: parse pck crl
 		// 4.1.2.5.7: check pck crl issuer
-		intermediateCrl, err = client.GetPckCrl(intermediateCert.Subject.CommonName)
+		intermediateCrl, err = options.PcsClient.GetPckCrl(intermediateCert.Subject.CommonName)
 		if err != nil {
 			return nil, errors.Wrap(err, "get intermediate crl failed")
 		}
 	}
 
-	err = verifyCert(intermediateCert, rootCert, intermediateCert.Subject.CommonName, rootCrl, options.Now)
+	err = verifyCert(intermediateCert, rootCert, intermediateCert.Subject.CommonName, rootCrl, options.PcsClient.now)
 	if err != nil {
 		return nil, errors.Wrap(err, "verify intermediate cert failed")
 	}
 	// 4.1.2.5.8: check if pck cert is revoked
-	err = verifyCert(pckCert, intermediateCert, "Intel SGX PCK Certificate", intermediateCrl, options.Now)
+	err = verifyCert(pckCert, intermediateCert, "Intel SGX PCK Certificate", intermediateCrl, options.PcsClient.now)
 	if err != nil {
 		return nil, errors.Wrap(err, "verify pck cert failed")
 	}

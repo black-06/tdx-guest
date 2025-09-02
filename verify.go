@@ -17,27 +17,36 @@ import (
 type VerifyOptions struct {
 	GetCollateral bool
 	CheckCrl      bool
-	PcsBaseUrl    string
-	Now           time.Time
+	PcsClient     PcsClient
 }
 
 func DefaultVerifyOptions() VerifyOptions {
+	const pcsBaseUrl = "https://api.trustedservices.intel.com"
 	return VerifyOptions{
-		PcsBaseUrl: "https://api.trustedservices.intel.com",
-		Now:        time.Now(),
+		GetCollateral: false,
+		CheckCrl:      false,
+		PcsClient:     NewPcsClient(pcsBaseUrl, time.Now(), defaultRequest),
 	}
 }
 
 // VerifyQuote verifies the TDX quote using the pck certificate, tcb info, and qe identity.
 // Supported quote formats - QuoteV5.
 // https://github.com/intel/SGX-TDX-DCAP-QuoteVerificationLibrary/tree/v1.1.8886 (qvl)
-func VerifyQuote(quoteRaw []byte, options VerifyOptions) error {
+func VerifyQuote(quoteRaw []byte, options VerifyOptions) (*SgxQuote, error) {
 	// 4.1.2.5.1, 4.1.2.5.2: check parameters
 	// 4.1.2.5.3: parse quote, check format
 	quote, err := parseQuote(quoteRaw)
 	if err != nil {
-		return errors.Wrap(err, "parse quote failed")
+		return nil, errors.Wrap(err, "parse quote failed")
 	}
+	err = verifyQuote(quote, options)
+	if err != nil {
+		return nil, errors.Wrap(err, "verify quote failed")
+	}
+	return quote, nil
+}
+
+func verifyQuote(quote *SgxQuote, options VerifyOptions) error {
 	// 4.1.2.5.4, 4.1.2.5.6, 4.1.2.5.7, 4.1.2.5.8 in parsePckCert
 	pckCert, err := parsePckCert(quote.SignatureData.Data.Data, options)
 	if err != nil {
@@ -50,9 +59,8 @@ func VerifyQuote(quoteRaw []byte, options VerifyOptions) error {
 		if err != nil {
 			return errors.Wrap(err, "parse pck cert extension failed")
 		}
-		client := NewPcsClient(options.PcsBaseUrl, options.Now)
 		// 4.1.2.5.9: get tcb info
-		tcbInfo, err := client.GetTcbInfo(pckExt.Fmspc)
+		tcbInfo, err := options.PcsClient.GetTcbInfo(pckExt.Fmspc)
 		if err != nil {
 			return errors.Wrap(err, "get tcb info failed")
 		}
@@ -74,28 +82,36 @@ func VerifyQuote(quoteRaw []byte, options VerifyOptions) error {
 		if !bytes.Equal(pckExt.PceID[:], tcbInfo.PceID) {
 			return errors.Errorf("pceid in pck cert %x does not match pceid in tcb info %x", tcbInfo.PceID, tcbInfo.PceID)
 		}
-		// 4.1.2.5.12
-		moduleIdentityId := fmt.Sprintf("TDX_%02x", quote.ReportBody.TeeTcbSvn[1])
-		moduleIdentity, ok := find(tcbInfo.TdxModuleIdentities, func(identity TdxModuleIdentity) bool {
-			return strings.EqualFold(identity.ID, moduleIdentityId)
-		})
-		if !ok {
-			return errors.New("tdx module identity not found")
-		}
+
 		if tcbInfo.Version >= 3 && tcbInfo.ID == "TDX" {
+			// 4.1.2.5.12
+			var tdxModule TdxModule
+			if moduleVersion := quote.ReportBody.TeeTcbSvn[1]; moduleVersion > 0 {
+				moduleIdentityId := fmt.Sprintf("TDX_%02x", moduleVersion)
+				moduleIdentity, ok := find(tcbInfo.TdxModuleIdentities, func(identity TdxModuleIdentity) bool {
+					return strings.EqualFold(identity.ID, moduleIdentityId)
+				})
+				if !ok {
+					return errors.New("tdx module identity not found")
+				}
+				tdxModule = moduleIdentity.TdxModule
+			} else {
+				tdxModule = tcbInfo.TdxModule
+			}
+
 			// 4.1.2.5.12.1
-			if !bytes.Equal(quote.ReportBody.MrSignerSeam[:], moduleIdentity.MrSigner) {
-				return errors.Errorf("mr signer in quote %x does not match mr signer in tcb info %x", quote.ReportBody.MrSignerSeam, moduleIdentity.MrSigner)
+			if !bytes.Equal(quote.ReportBody.MrSignerSeam[:], tdxModule.MrSigner) {
+				return errors.Errorf("mr signer in quote %x does not match mr signer in tcb info %x", quote.ReportBody.MrSignerSeam, tdxModule.MrSigner)
 			}
 			// 4.1.2.5.12.2
 			// attributes mask is not used in qvl, is it a bug?
-			if !bytes.Equal(quote.ReportBody.SeamAttributes[:], moduleIdentity.Attributes) {
-				return errors.Errorf("attributes in quote %x does not match attributes in tcb info %x", quote.ReportBody.SeamAttributes, moduleIdentity.Attributes)
+			if !bytes.Equal(quote.ReportBody.SeamAttributes[:], tdxModule.Attributes) {
+				return errors.Errorf("attributes in quote %x does not match attributes in tcb info %x", quote.ReportBody.SeamAttributes, tdxModule.Attributes)
 			}
 		}
 
 		// 4.1.2.5.18
-		err = verifyTcbLevel(moduleIdentity, pckExt.Tcb, quote.ReportBody.TeeTcbSvn)
+		err = verifyTcbLevel(tcbInfo.TcbLevels, pckExt.Tcb, quote.ReportBody.TeeTcbSvn)
 		if err != nil {
 			return errors.Wrap(err, "verify tcb level failed")
 		}
@@ -120,9 +136,8 @@ func VerifyQuote(quoteRaw []byte, options VerifyOptions) error {
 	}
 
 	if options.GetCollateral {
-		client := NewPcsClient(options.PcsBaseUrl, options.Now)
 		// 4.1.2.5.15 in GetQeIdentity
-		qeIdentity, err := client.GetQeIdentity()
+		qeIdentity, err := options.PcsClient.GetQeIdentity()
 		if err != nil {
 			return errors.Wrap(err, "get qe identity failed")
 		}
@@ -185,8 +200,8 @@ func verifyQeReport(qeReport EnclaveReport, qeIdentity *EnclaveIdentity) error {
 // In qvl, here status is very complicated.
 // We refer to the implementation of github.com/google/go-tdx-guest and only check TcbStatusUpToDate.
 // https://github.com/google/go-tdx-guest/blob/v0.3.1/verify/verify.go#L940-L964
-func verifyTcbLevel(moduleIdentity TdxModuleIdentity, pckTcb PckTcb, teeTcbSvn [16]byte) error {
-	tcbLevel, ok := matchTcbLevels(moduleIdentity.TcbLevels, pckTcb, teeTcbSvn)
+func verifyTcbLevel(tcbLevels []TcbLevel, pckTcb PckTcb, teeTcbSvn [16]byte) error {
+	tcbLevel, ok := matchTcbLevels(tcbLevels, pckTcb, teeTcbSvn)
 	if !ok {
 		return errors.New("matching tcb level not found")
 	}
@@ -196,7 +211,7 @@ func verifyTcbLevel(moduleIdentity TdxModuleIdentity, pckTcb PckTcb, teeTcbSvn [
 
 	if teeTcbSvn[1] > 0 {
 		isvSvn := uint16(teeTcbSvn[0])
-		tcbLevel, ok = find(moduleIdentity.TcbLevels, func(level TcbLevel) bool { return isvSvn >= level.Tcb.IsvSvn })
+		tcbLevel, ok = find(tcbLevels, func(level TcbLevel) bool { return isvSvn >= level.Tcb.IsvSvn })
 		if !ok {
 			return errors.New("tdx module tcb level not found")
 		}

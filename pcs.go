@@ -19,10 +19,16 @@ import (
 type PcsClient struct {
 	baseUrl string
 	now     time.Time
+	request Request
 }
 
-func NewPcsClient(baseUrl string, now time.Time) PcsClient {
-	return PcsClient{baseUrl: baseUrl, now: now}
+type Request func(url string) ([]byte, http.Header, error)
+
+func NewPcsClient(baseUrl string, now time.Time, request Request) PcsClient {
+	if request == nil {
+		request = defaultRequest
+	}
+	return PcsClient{baseUrl: baseUrl, now: now, request: request}
 }
 
 func (client *PcsClient) GetRootCrl() (*x509.RevocationList, error) {
@@ -63,6 +69,9 @@ func (client *PcsClient) GetPckCrl(commonName string) (*x509.RevocationList, err
 	}
 
 	block, _ := pem.Decode(body)
+	if block == nil {
+		return nil, errors.Wrap(err, "parse crl failed")
+	}
 	crl, err := x509.ParseRevocationList(block.Bytes)
 	if err != nil {
 		return nil, errors.Wrap(err, "parse crl failed")
@@ -165,7 +174,7 @@ func (client *PcsClient) GetQeIdentity() (*EnclaveIdentity, error) {
 	return &enclaveIdentity, nil
 }
 
-func (client *PcsClient) request(url string) ([]byte, http.Header, error) {
+func defaultRequest(url string) ([]byte, http.Header, error) {
 	response, err := http.Get(url)
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "request failed")
