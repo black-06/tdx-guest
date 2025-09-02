@@ -15,8 +15,8 @@ import (
 )
 
 type VerifyOptions struct {
-	GetCollateral bool
-	CheckCrl      bool
+	GetCollateral bool // download the collateral from intel pcs and check.
+	CheckCrl      bool // download the crl (certificate revocation list) and check if quote pck cert is revoked.
 	PcsClient     PcsClient
 }
 
@@ -30,7 +30,7 @@ func DefaultVerifyOptions() VerifyOptions {
 }
 
 // VerifyQuote verifies the TDX quote using the pck certificate, tcb info, and qe identity.
-// Supported quote formats - QuoteV5.
+// Supported quote formats - QuoteV4, QuoteV5.
 // https://github.com/intel/SGX-TDX-DCAP-QuoteVerificationLibrary/tree/v1.1.8886 (qvl)
 func VerifyQuote(quoteRaw []byte, options VerifyOptions) (*SgxQuote, error) {
 	// 4.1.2.5.1, 4.1.2.5.2: check parameters
