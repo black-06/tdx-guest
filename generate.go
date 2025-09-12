@@ -49,11 +49,14 @@ const (
 	iocSizeShift = iocTypeShift + iocTypeBits
 	iocDirShift  = iocSizeShift + iocSizeBits
 
-	// 	iowr(typ, nr, size)     = ioc(iocRead | iocWrite, typ, nr, size)
-	// 	ioc(dir, typ, nr, size) = (dir << iocDirShift) | (typ << iocTypeShift) | (nr << iocNrShift) | (size << iocSizeShift)
-	// 	tdxCmdGetReport = iowr('T', 1, struct tdx_report_req)
+	// iowr(typ, nr, size)     = ioc(iocRead | iocWrite, typ, nr, size)
+	// ioc(dir, typ, nr, size) = (dir << iocDirShift) | (typ << iocTypeShift) | (nr << iocNrShift) | (size << iocSizeShift)
+
+	// tdxCmdGetReport = iowr('T', 1, struct tdx_report_req)
+	// https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L68
 	tdxCmdGetReport = ((iocRead | iocWrite) << iocDirShift) | ('T' << iocTypeShift) | (1 << iocNrShift) | (unsafe.Sizeof(TdxReportReq{}) << iocSizeShift)
-	// 	tdxCmdGetQuote  = ioc('T', 1, struct tdx_quote_req)
+	// tdxCmdGetQuote = ior('T', 4, struct tdx_quote_req)
+	// https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/DCAP_1.22/QuoteGeneration/quote_wrapper/tdx_attest/tdx_attest.c#L76
 	tdxCmdGetQuote = ((iocRead) << iocDirShift) | ('T' << iocTypeShift) | (4 << iocNrShift) | (unsafe.Sizeof(TdxQuoteReq{}) << iocSizeShift)
 )
 
@@ -166,7 +169,7 @@ func getTdxQuote(device uintptr, report [reportSize]byte) ([]byte, error) {
 	}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, device, tdxCmdGetQuote, uintptr(unsafe.Pointer(&arg)))
 	if errno != 0 {
-		return nil, errno
+		return nil, errors.Wrap(errno, "system call ioctl failed")
 	}
 	if hdr.Status != 0 || hdr.OutLen <= headerSize {
 		switch hdr.Status {
